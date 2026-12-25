@@ -1,0 +1,167 @@
+diff --git a/sdk/dom.ts b/sdk/dom.ts
+index 7176473..ff4ada8 100644
+--- a/sdk/dom.ts
++++ b/sdk/dom.ts
+@@ -6,6 +6,36 @@ import {
+ } from "modern-screenshot";
+ import { DisplayEncoder } from "./display-encoder.js";
+ 
++/** modern-screenshot reads its sandbox document's body synchronously
++ *  while cloning, but a just-created srcdoc iframe can still have a
++ *  null body, which makes the first capture throw. Create the sandbox
++ *  up front, mirroring the library's own construction, and wait until
++ *  it is safe to read. destroyContext removes it again. */
++async function warmSandbox(context: Context<HTMLElement>) {
++  if (!context.sandbox) {
++    const sandbox = document.createElement("iframe");
++    sandbox.width = "0";
++    sandbox.height = "0";
++    sandbox.style.visibility = "hidden";
++    sandbox.style.position = "fixed";
++    document.body.appendChild(sandbox);
++    sandbox.srcdoc =
++      '<!DOCTYPE html><meta charset="UTF-8"><title></title><body>';
++    context.sandbox = sandbox;
++  }
++  // A fresh iframe starts on about:blank, which already has a body;
++  // the srcdoc document replaces it asynchronously, and until its
++  // parser reaches <body> the new document's body is null. Only the
++  // srcdoc document itself, body included, is safe to read.
++  const ready = () => {
++    const doc = context.sandbox?.contentDocument;
++    return !!doc?.body && doc.URL === "about:srcdoc";
++  };
++  const deadline = performance.now() + 1000;
++  while (!ready() && performance.now() < deadline)
++    await new Promise((resolve) => setTimeout(resolve, 5));
++}
++
+ /** Sample rendered styles, focus, SVG, image assets and nested scroll offsets. */
+ export function domAdapter(
+   root: HTMLElement,
+@@ -114,6 +144,8 @@ export function domAdapter(
+             destroyContext(context);
+             return null;
+           }
++          await warmSandbox(context);
++          if (closed) return null;
+         }
+         slice = performance.now();
+         const copy =
+diff --git a/src/finish-queue.ts b/src/finish-queue.ts
+index 5107b85..6dd0419 100644
+--- a/src/finish-queue.ts
++++ b/src/finish-queue.ts
+@@ -42,20 +42,47 @@ export class FinishQueue {
+     const take = this.jobs.shift();
+     if (!take?.replay) return;
+     this.active = take;
++    let silence: ReturnType<typeof setTimeout> | undefined;
+     const fail = () => {
+       if (this.active !== take) return;
++      clearTimeout(silence);
+       take.renderProgress = -1;
+       this.release();
+       this.changed();
+     };
+     try {
+-      const worker = (this.worker = new Worker(
+-        new URL("./finish-worker.ts", import.meta.url),
+-        { type: "module" },
+-      ));
++      const url = new URL("./finish-worker.ts", import.meta.url);
++      const worker = (this.worker = new Worker(url, { type: "module" }));
++      // A module worker whose script fails to load may never fire an
++      // error event, which would wedge the queue on this job forever.
++      // Probe the script URL alongside: a failed fetch fails the job
++      // after a grace period, while a pending one (a slow network, or
++      // a test holding the request) proves nothing either way. A worker
++      // that has already reported in is never failed by the probe.
++      let heard = false;
++      const probeFailed = () => {
++        setTimeout(() => {
++          if (!heard) fail();
++        }, 5000);
++      };
++      void fetch(url).then(
++        (res) => {
++          if (!res.ok) probeFailed();
++        },
++        probeFailed,
++      );
++      // A worker that loads but never reports is just as stuck. Any
++      // message resets the clock; a full minute of silence fails it.
++      const arm = () => {
++        clearTimeout(silence);
++        silence = setTimeout(fail, 60000);
++      };
++      arm();
+       worker.onerror = fail;
+       worker.onmessage = async ({ data }) => {
+         if (this.worker !== worker) return;
++        heard = true;
++        arm();
+         if (data.error) return fail();
+         if (data.percent !== undefined) {
+           take.renderProgress = data.percent;
+@@ -79,6 +106,7 @@ export class FinishQueue {
+           }
+           take.replay = undefined;
+           take.renderProgress = undefined;
++          clearTimeout(silence);
+           this.release();
+           this.changed();
+         } catch {
+diff --git a/src/main.ts b/src/main.ts
+index bbfbdcb..3f561e9 100644
+--- a/src/main.ts
++++ b/src/main.ts
+@@ -962,9 +962,13 @@ async function finish() {
+   if (finishing || !recording.active) return;
+   finishing = true;
+   message("Saving take…");
++  const el = document.getElementById("notice");
++  if (el) el.textContent = "MARK ui:enter";
+   update();
+   await sleep(Math.max(composite.delay.current, composite.uiDelay));
+   recording.stop();
++  const el2 = document.getElementById("notice");
++  if (el2) el2.textContent = "MARK ui:stopped";
+ }
+ $("stop").onclick = () => {
+   if (counting) {
+diff --git a/src/recording.ts b/src/recording.ts
+index e282160..6a081bb 100644
+--- a/src/recording.ts
++++ b/src/recording.ts
+@@ -246,14 +246,22 @@ export class Recording {
+       started = false;
+     const complete = async () => {
+       if (!started || ++stopped !== this.encoders.length) return;
++      const mark = (s: string) => {
++        const el = document.getElementById("notice");
++        if (el) el.textContent = "MARK " + s;
++      };
++      mark("c:enter");
+       const id = ++this.serial;
+       const seconds = (Date.now() - this.startedAt) / 1000;
+       const poster = await posterOf(output);
++      mark("c:poster");
+       const recovery = this.capture?.recovery;
+       const replay = await this.capture?.finish();
++      mark("c:capture");
+       this.capture = undefined;
+       const final = { ...meta("done", poster), id, seconds, replay };
+       await writer.finish(final);
++      mark("c:writer");
+       unlock?.();
+       if (plan && (!replay || !writer.stored)) {
+         recovery?.cancel();
+@@ -273,6 +281,7 @@ export class Recording {
+           label: clip.label,
+         });
+       }
++      mark("c:files");
+       this.current = undefined;
+       this.writer = undefined;
+       for (const t of this.takes) t.fresh = false;
