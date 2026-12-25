@@ -117,21 +117,6 @@ function encoder(
 function release(recorder: MediaRecorder) {
   recorder.stream.getVideoTracks().forEach((t) => t.stop());
 }
-/** Bound a finalization step so a stalled capture or storage write can
- *  never wedge the studio on "Saving take…". The quick clip is already
- *  safe in the writer, so the take lands without the optional extras. */
-function bounded<T>(
-  step: Promise<T> | undefined,
-  ms: number,
-): Promise<T | undefined> {
-  if (!step) return Promise.resolve(undefined);
-  return Promise.race([
-    step,
-    new Promise<undefined>((resolve) =>
-      setTimeout(() => resolve(undefined), ms),
-    ),
-  ]);
-}
 export function preflight(canvas: HTMLCanvasElement, high = false) {
   const rec = encoder(canvas, undefined, high);
   release(rec);
@@ -265,19 +250,10 @@ export class Recording {
       const seconds = (Date.now() - this.startedAt) / 1000;
       const poster = await posterOf(output);
       const recovery = this.capture?.recovery;
-      let replay: Replay | undefined;
-      try {
-        replay = await bounded(this.capture?.finish(), 8000);
-      } catch {
-        replay = undefined;
-      }
+      const replay = await this.capture?.finish();
       this.capture = undefined;
       const final = { ...meta("done", poster), id, seconds, replay };
-      try {
-        await bounded(writer.finish(final), 8000);
-      } catch {
-        /* The take still lands from whatever the writer flushed. */
-      }
+      await writer.finish(final);
       unlock?.();
       if (plan && (!replay || !writer.stored)) {
         recovery?.cancel();

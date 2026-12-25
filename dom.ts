@@ -10,7 +10,7 @@ import { DisplayEncoder } from "./display-encoder.js";
  *  while cloning, but a just-created srcdoc iframe can still have a
  *  null body, which makes the first capture throw. Create the sandbox
  *  up front, mirroring the library's own construction, and wait until
- *  it has a body. destroyContext removes it again. */
+ *  it is safe to read. destroyContext removes it again. */
 async function warmSandbox(context: Context<HTMLElement>) {
   if (!context.sandbox) {
     const sandbox = document.createElement("iframe");
@@ -23,11 +23,16 @@ async function warmSandbox(context: Context<HTMLElement>) {
       '<!DOCTYPE html><meta charset="UTF-8"><title></title><body>';
     context.sandbox = sandbox;
   }
+  // A fresh iframe starts on about:blank, which already has a body;
+  // the srcdoc document replaces it asynchronously, and until its
+  // parser reaches <body> the new document's body is null. Only the
+  // srcdoc document itself, body included, is safe to read.
+  const ready = () => {
+    const doc = context.sandbox?.contentDocument;
+    return !!doc?.body && doc.URL === "about:srcdoc";
+  };
   const deadline = performance.now() + 1000;
-  while (
-    !context.sandbox.contentDocument?.body &&
-    performance.now() < deadline
-  )
+  while (!ready() && performance.now() < deadline)
     await new Promise((resolve) => setTimeout(resolve, 5));
 }
 
