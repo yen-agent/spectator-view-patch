@@ -1,0 +1,208 @@
+diff --git a/sdk/dom.ts b/sdk/dom.ts
+index 7176473..ff4ada8 100644
+--- a/sdk/dom.ts
++++ b/sdk/dom.ts
+@@ -6,6 +6,36 @@ import {
+ } from "modern-screenshot";
+ import { DisplayEncoder } from "./display-encoder.js";
+ 
++/** modern-screenshot reads its sandbox document's body synchronously
++ *  while cloning, but a just-created srcdoc iframe can still have a
++ *  null body, which makes the first capture throw. Create the sandbox
++ *  up front, mirroring the library's own construction, and wait until
++ *  it is safe to read. destroyContext removes it again. */
++async function warmSandbox(context: Context<HTMLElement>) {
++  if (!context.sandbox) {
++    const sandbox = document.createElement("iframe");
++    sandbox.width = "0";
++    sandbox.height = "0";
++    sandbox.style.visibility = "hidden";
++    sandbox.style.position = "fixed";
++    document.body.appendChild(sandbox);
++    sandbox.srcdoc =
++      '<!DOCTYPE html><meta charset="UTF-8"><title></title><body>';
++    context.sandbox = sandbox;
++  }
++  // A fresh iframe starts on about:blank, which already has a body;
++  // the srcdoc document replaces it asynchronously, and until its
++  // parser reaches <body> the new document's body is null. Only the
++  // srcdoc document itself, body included, is safe to read.
++  const ready = () => {
++    const doc = context.sandbox?.contentDocument;
++    return !!doc?.body && doc.URL === "about:srcdoc";
++  };
++  const deadline = performance.now() + 1000;
++  while (!ready() && performance.now() < deadline)
++    await new Promise((resolve) => setTimeout(resolve, 5));
++}
++
+ /** Sample rendered styles, focus, SVG, image assets and nested scroll offsets. */
+ export function domAdapter(
+   root: HTMLElement,
+@@ -114,6 +144,8 @@ export function domAdapter(
+             destroyContext(context);
+             return null;
+           }
++          await warmSandbox(context);
++          if (closed) return null;
+         }
+         slice = performance.now();
+         const copy =
+diff --git a/src/finish-queue.ts b/src/finish-queue.ts
+index 5107b85..6dd0419 100644
+--- a/src/finish-queue.ts
++++ b/src/finish-queue.ts
+@@ -42,20 +42,47 @@ export class FinishQueue {
+     const take = this.jobs.shift();
+     if (!take?.replay) return;
+     this.active = take;
++    let silence: ReturnType<typeof setTimeout> | undefined;
+     const fail = () => {
+       if (this.active !== take) return;
++      clearTimeout(silence);
+       take.renderProgress = -1;
+       this.release();
+       this.changed();
+     };
+     try {
+-      const worker = (this.worker = new Worker(
+-        new URL("./finish-worker.ts", import.meta.url),
+-        { type: "module" },
+-      ));
++      const url = new URL("./finish-worker.ts", import.meta.url);
++      const worker = (this.worker = new Worker(url, { type: "module" }));
++      // A module worker whose script fails to load may never fire an
++      // error event, which would wedge the queue on this job forever.
++      // Probe the script URL alongside: a failed fetch fails the job
++      // after a grace period, while a pending one (a slow network, or
++      // a test holding the request) proves nothing either way. A worker
++      // that has already reported in is never failed by the probe.
++      let heard = false;
++      const probeFailed = () => {
++        setTimeout(() => {
++          if (!heard) fail();
++        }, 5000);
++      };
++      void fetch(url).then(
++        (res) => {
++          if (!res.ok) probeFailed();
++        },
++        probeFailed,
++      );
++      // A worker that loads but never reports is just as stuck. Any
++      // message resets the clock; a full minute of silence fails it.
++      const arm = () => {
++        clearTimeout(silence);
++        silence = setTimeout(fail, 60000);
++      };
++      arm();
+       worker.onerror = fail;
+       worker.onmessage = async ({ data }) => {
+         if (this.worker !== worker) return;
++        heard = true;
++        arm();
+         if (data.error) return fail();
+         if (data.percent !== undefined) {
+           take.renderProgress = data.percent;
+@@ -79,6 +106,7 @@ export class FinishQueue {
+           }
+           take.replay = undefined;
+           take.renderProgress = undefined;
++          clearTimeout(silence);
+           this.release();
+           this.changed();
+         } catch {
+diff --git a/src/recording.ts b/src/recording.ts
+index e282160..6c6e63d 100644
+--- a/src/recording.ts
++++ b/src/recording.ts
+@@ -55,6 +55,19 @@ function posterOf(canvas: HTMLCanvasElement) {
+     }
+   });
+ }
++// Finalizing a take awaits browser encode and storage steps whose promises
++// can stay pending forever (a dropped toBlob callback, a stuck store
++// request). Bound each one: past the limit the take finishes without that
++// piece instead of wedging on "Saving take…" with the library locked.
++function settleWithin<T>(promise: Promise<T>, ms: number) {
++  let timer: ReturnType<typeof setTimeout> | undefined;
++  return Promise.race([
++    promise.catch(() => undefined),
++    new Promise<undefined>((resolve) => {
++      timer = setTimeout(() => resolve(undefined), ms);
++    }),
++  ]).finally(() => clearTimeout(timer));
++}
+ 
+ function encoder(
+   canvas: HTMLCanvasElement,
+@@ -248,12 +261,12 @@ export class Recording {
+       if (!started || ++stopped !== this.encoders.length) return;
+       const id = ++this.serial;
+       const seconds = (Date.now() - this.startedAt) / 1000;
+-      const poster = await posterOf(output);
++      const poster = await settleWithin(posterOf(output), 8000);
+       const recovery = this.capture?.recovery;
+       const replay = await this.capture?.finish();
+       this.capture = undefined;
+       const final = { ...meta("done", poster), id, seconds, replay };
+-      await writer.finish(final);
++      await settleWithin(writer.finish(final), 8000);
+       unlock?.();
+       if (plan && (!replay || !writer.stored)) {
+         recovery?.cancel();
+@@ -261,7 +274,8 @@ export class Recording {
+       }
+       const clips: Clip[] = [];
+       for (const [i, clip] of final.clips.entries()) {
+-        const file = await writer.file(i, clip).catch(() => null);
++        const file =
++          (await settleWithin(writer.file(i, clip), 8000)) ?? null;
+         if (!file?.size) {
+           failed = true;
+           continue;
+diff --git a/src/replay-capture.ts b/src/replay-capture.ts
+index 160d7bf..292655c 100644
+--- a/src/replay-capture.ts
++++ b/src/replay-capture.ts
+@@ -198,11 +198,19 @@ export class ReplayCapture {
+       arrival,
+     });
+     // Save exactly the received pixels before perspective, tint or glow.
++    // Encode from a private snapshot: the live frame canvas keeps being
++    // drawn into and can be resized by the next frame, and a resize drops
++    // an in-flight toBlob callback, which would leave this write pending
++    // forever and wedge finish() on Promise.all(this.writes).
++    const snapshot = document.createElement("canvas");
++    snapshot.width = frame.width;
++    snapshot.height = frame.height;
++    snapshot.getContext("2d")?.drawImage(frame, 0, 0);
+     this.write(
+       DISPLAYS,
+       this.frames++,
+       new Promise<Blob>((resolve, reject) =>
+-        frame.toBlob(
++        snapshot.toBlob(
+           (b) => (b ? resolve(b) : reject(Error("Snapshot failed"))),
+           "image/png",
+         ),
+@@ -252,7 +260,18 @@ export class ReplayCapture {
+     clearTimeout(timeout);
+     if (!this.failed && this.waiting) this.saveDisplay(this.waiting);
+     if (!this.failed) this.flush();
+-    await Promise.all(this.writes);
++    // A write whose encode or store step never settles must not wedge the
++    // take: past the bound, finish without the replay, like any other
++    // capture failure. The quick recording is stored separately.
++    let drainTimer: ReturnType<typeof setTimeout> | undefined;
++    const drained = await Promise.race([
++      Promise.all(this.writes).then(() => true),
++      new Promise<boolean>((resolve) => {
++        drainTimer = setTimeout(() => resolve(false), 8000);
++      }),
++    ]);
++    clearTimeout(drainTimer);
++    if (!drained) this.failed = true;
+     if (this.failed || !this.cameraChunks || !this.frames) return;
+     return {
+       width: this.plan.width,
